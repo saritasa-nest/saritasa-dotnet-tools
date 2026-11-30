@@ -35,7 +35,7 @@ internal abstract class Write
 
     /// <summary>
     /// "user.Settings = x", "user.Settings.Profile = x": the start of the path asked about was assigned on the
-    /// variable itself, or through another name for the same object, as "settings.Profile = x".
+    /// variable itself.
     /// </summary>
     public sealed class MemberWritten : Write
     {
@@ -163,7 +163,9 @@ internal abstract class Write
     }
 
     /// <summary>
-    /// The walk cannot read this path: unreachable code, or an out argument of something that is not a call.
+    /// The walk cannot read this path: unreachable code, an out argument of something that is not a call, or an
+    /// assignment that reaches the path through another name, as "settings.Profile = x" or
+    /// "var settings = user.Settings".
     /// </summary>
     public sealed class Unreadable : Write
     {

@@ -325,7 +325,7 @@ what `IncludeSearcher` makes of each one.
 | `LambdaParameter(parameter, …)` | the start of a lambda body | cross the bridge out of that parameter |
 | `NothingNew` | a block the walk has already read | `Loaded` — this path adds nothing |
 | `NeverWritten` | the start of a body, with no write anywhere above | `NotLoaded(path)` |
-| `Unreadable` | a body the walker cannot read | `Unknown` |
+| `Unreadable` | a body the walker cannot read, or an assignment that reaches the path through another name (see [Another name for the path](#another-name-for-the-path)) | `Unknown` |
 | nothing at all | a statement that does not write the variable | keep reading upward |
 
 An assignment of a property splits the path where it ends, and both parts are searched backward like any
@@ -786,3 +786,27 @@ Constructor arguments are never read: `new User(settings)` counts as loaded, lik
 Out of scope: an assignment inside a called method, a lambda or a local function, which is not analyzed as
 everywhere else; a `foreach` over elements is judged like any other statement, so elements that the query did not
 load give INCL002.
+
+### Another name for the path
+
+Only assignments on the variable itself are followed. Objects of the path reached through another name are not
+tracked, so when the walk meets such a name it cannot say the path is missing, and gives INCL004 instead of
+INCL002. For `Settings.Profile` of `user`:
+
+| Statement above the use | Why the walk stops |
+|---|---|
+| `settings.Profile = x`, whatever `settings` is | `Profile` is a property of the path, and `settings` may be `user.Settings` |
+| `var settings = user.Settings` | an object inside the path got another name, and `Profile` may be set through it |
+
+A property of the path is matched by its symbol, from the type of the variable on (a collection step continues
+with its element type), so `manager.Profile` (`User.Profile`) is not `UserSettings.Profile`. Where the type is not
+known, as for a compiler temporary, the name decides.
+
+Not a reason to stop:
+
+- `new UserSettings { Profile = x }` and `settings with { Profile = x }`: the object is new, nothing else names it.
+- `var profile = user.Settings.Profile`: the end of the path; whatever is set through it does not change whether
+  `Profile` is loaded.
+- `var other = user`: the entity itself; an assignment through `other` is caught by the first row.
+
+Write through the variable (`user.Settings.Profile = x`) or Include the path to keep the check exact.

@@ -33,6 +33,33 @@ internal static class RoslynReader
     }
 
     /// <summary>
+    /// The type of the elements of a collection, e.g. <c>Order</c> of <c>ICollection&lt;Order&gt;</c>; null for a
+    /// type that is not a collection. A string is not one.
+    /// </summary>
+    /// <param name="type">Type.</param>
+    /// <returns>Element type or null.</returns>
+    public static ITypeSymbol? GetElementType(ITypeSymbol type)
+    {
+        const string enumerable = "System.Collections.Generic.IEnumerable`1";
+
+        if (type is IArrayTypeSymbol array)
+        {
+            return array.ElementType;
+        }
+
+        if (type.SpecialType == SpecialType.System_String)
+        {
+            return null;
+        }
+
+        var enumerableType = IsType(type, enumerable)
+            ? (INamedTypeSymbol)type
+            : type.AllInterfaces.FirstOrDefault(face => IsType(face, enumerable));
+
+        return enumerableType?.TypeArguments[0];
+    }
+
+    /// <summary>
     /// Removes conversion and delegate creation wrappers around an operation.
     /// </summary>
     /// <param name="operation">Operation.</param>

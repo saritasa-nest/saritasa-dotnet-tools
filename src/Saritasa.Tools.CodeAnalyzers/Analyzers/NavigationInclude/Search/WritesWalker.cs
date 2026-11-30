@@ -1,8 +1,9 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FlowAnalysis;
 using Microsoft.CodeAnalysis.Operations;
-using Saritasa.Tools.CodeAnalyzers.Analyzers.NavigationInclude.Aliasing;
 using Saritasa.Tools.CodeAnalyzers.Analyzers.NavigationInclude.Requirements;
+using Saritasa.Tools.CodeAnalyzers.Analyzers.NavigationInclude.Roslyn;
 
 namespace Saritasa.Tools.CodeAnalyzers.Analyzers.NavigationInclude.Search;
 
@@ -89,22 +90,7 @@ internal sealed class WritesWalker
 
         return operation switch
         {
-            // "user = ..." and "var user = ...": the variable comes from the assigned value.
-            ISimpleAssignmentOperation assignment when WritesVariable(assignment, statement, variable, path)
-                => new Write.Written(Value.Create(assignment.Value, statement)),
-
-            // "user.Settings = ..." or "user.Settings.Profile = ..." for "Settings.Profile" (the compiler also
-            // rewrites "new User { Settings = ... }" into this form). Another property says nothing, so the walk
-            // keeps reading upward.
-            ISimpleAssignmentOperation assignment when
-                ReadAssignedCount(assignment, statement, variable, path) is { } assignedCount
-                => new Write.MemberWritten(assignedCount, statement),
-
-            // "settings.Profile = ..." where settings is user.Settings, for "Settings.Profile" of user: the same
-            // object reached through another name.
-            ISimpleAssignmentOperation assignment when
-                ReadAliasWrite(assignment, statement, variable, path) is { } aliasWrite
-                => aliasWrite,
+            ISimpleAssignmentOperation assignment => ReadAssignment(assignment, statement, variable, path),
 
             // "#1 = ...": a temporary value the compiler creates for ?:, ??, object initializers and foreach.
             IFlowCaptureOperation capture when AreSame(capture.Id, variable)
@@ -119,70 +105,167 @@ internal sealed class WritesWalker
     }
 
     /// <summary>
-    /// True for "user = ...", where the variable itself is assigned. The compiler writes "user = x" through a
-    /// temporary when x spans several statements, as "#0 = user; ...; #0 = #1": the temporary then stands for user.
+    /// What a plain "=" means for the variable and the path asked about it; null when it says nothing and the walk
+    /// keeps reading upward.
     /// </summary>
-    private bool WritesVariable(ISimpleAssignmentOperation assignment, CodePosition statement, object variable, NavigationPath path)
-    {
-        var target = ReadThroughCapture(assignment.Target, statement, variable, path) ?? assignment.Target;
-
-        return AreSame(GetVariable(target), variable);
-    }
-
-    /// <summary>
-    /// For "user.Settings = ..." or "user.Settings.Profile = ...": how many properties at the start of the path
-    /// asked about the variable were assigned. Null when the statement assigns something else.
-    /// </summary>
-    private int? ReadAssignedCount(
+    /// <remarks>
+    /// Only an assignment on the variable itself is followed. An object of the path reached through another name
+    /// is not tracked, so an assignment that may change the path through such a name, or that makes such a name,
+    /// ends the walk with <see cref="Write.Unreadable"/>: the analyzer cannot say the path is missing.
+    /// </remarks>
+    private Write? ReadAssignment(
         ISimpleAssignmentOperation assignment,
         CodePosition statement,
         object variable,
         NavigationPath path)
     {
-        var properties = new List<string>();
-        var target = ReadThroughCapture(assignment.Target, statement, variable, path);
+        // The target is resolved once: resolving a temporary walks the blocks above, and the walker remembers them.
+        var (root, properties) = ReadPropertyChain(assignment.Target, statement, variable, path);
+        var assignsOnVariable = AreSame(GetVariable(root ?? assignment.Target), variable);
 
-        while (target is IPropertyReferenceOperation { Instance: { } instance } reference)
+        // "user = ..." and "var user = ...": the variable comes from the assigned value. The compiler writes
+        // "user = x" through a temporary when x spans several statements, as "#0 = user; ...; #0 = #1".
+        if (assignsOnVariable && properties.Count == 0)
         {
-            properties.Insert(0, reference.Property.Name);
-            target = ReadThroughCapture(instance, statement, variable, path);
+            return new Write.Written(Value.Create(assignment.Value, statement));
         }
 
-        return path.StartsWith(properties) && AreSame(GetVariable(target), variable)
-            ? properties.Count
-            : null;
+        // "user.Settings = ..." or "user.Settings.Profile = ..." for "Settings.Profile" (the compiler also
+        // rewrites "new User { Settings = ... }" into this form). Another property of the variable says nothing.
+        if (assignsOnVariable && path.StartsWith([.. properties.Select(property => property.Name)]))
+        {
+            return new Write.MemberWritten(properties.Count, statement);
+        }
+
+        // "settings.Profile = ..." for "Settings.Profile" of user: settings may be user.Settings.
+        if (!assignsOnVariable && properties.Count > 0 &&
+            !IsInObjectInitializer(assignment) &&
+            IsPropertyOfPath(properties[properties.Count - 1], variable, path))
+        {
+            return new Write.Unreadable();
+        }
+
+        // "var settings = user.Settings" for "Settings.Profile" of user: Profile may be assigned through settings.
+        if (TakesReferenceInsidePath(assignment.Value, variable, path))
+        {
+            return new Write.Unreadable();
+        }
+
+        return null;
     }
 
     /// <summary>
-    /// For an assignment through another name: a write of the path when it surely assigns one of its properties,
-    /// <see cref="Write.Unreadable"/> when it may, null when it does not. The path is read where the assignment is:
-    /// nothing below it assigns the variable or a property of the path, or the walk would have stopped there.
+    /// Splits "a.B.C" into the expression the chain starts at and the properties after it, B and C, reading
+    /// compiler temporaries on the way. The start is null when a temporary cannot name a single expression.
     /// </summary>
-    private static Write? ReadAliasWrite(
-        ISimpleAssignmentOperation assignment,
+    private (IOperation? Root, List<IPropertySymbol> Properties) ReadPropertyChain(
+        IOperation operation,
         CodePosition statement,
         object variable,
         NavigationPath path)
     {
-        // Inside an include chain the value is a query, not an entity. A property the path does not name cannot
-        // change it, and is not worth building the alias picture for.
-        if (path.Matched > 0 ||
-            assignment.Target is not IPropertyReferenceOperation and not IFlowCaptureReferenceOperation ||
-            (assignment.Target is IPropertyReferenceOperation { Property.Name: var name } &&
-             !path.Segments.Contains(name, StringComparer.Ordinal)))
+        var properties = new List<IPropertySymbol>();
+        var current = ReadThroughCapture(operation, statement, variable, path);
+
+        while (current is IPropertyReferenceOperation { Instance: { } instance } reference)
         {
-            return null;
+            properties.Insert(0, reference.Property);
+            current = ReadThroughCapture(instance, statement, variable, path);
         }
 
-        var (effect, assignedCount) = statement.FlowGraph.Aliases
-            .FindChainEffect(assignment.Target, statement, variable, path.Segments);
+        return (current, properties);
+    }
 
-        return effect switch
+    /// <summary>
+    /// True for "Profile = x" inside "new UserSettings { Profile = x }" or "settings with { Profile = x }": the
+    /// object is a new one, so no other name can reach it yet.
+    /// </summary>
+    private static bool IsInObjectInitializer(ISimpleAssignmentOperation assignment)
+        => assignment.Syntax.Parent is InitializerExpressionSyntax;
+
+    /// <summary>
+    /// True if the property is one of the path asked about the variable: <c>UserSettings.Profile</c> for
+    /// "Settings.Profile" of a user, but not <c>User.Profile</c>. Where the type of a step is not known, as for a
+    /// compiler temporary, the name decides.
+    /// </summary>
+    private static bool IsPropertyOfPath(IPropertySymbol property, object variable, NavigationPath path)
+    {
+        var steps = ResolvePath(variable, path);
+
+        for (var index = 0; index < steps.Length; index++)
         {
-            ChainEffect.Sure => new Write.MemberWritten(assignedCount, statement),
-            ChainEffect.Maybe => new Write.Unreadable(),
+            var matches = steps[index] is { } step
+                ? SymbolEqualityComparer.Default.Equals(step.OriginalDefinition, property.OriginalDefinition)
+                : string.Equals(path.Segments[index], property.Name, StringComparison.Ordinal);
+
+            if (matches)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True for <c>user.Settings</c> when the path asked about user is "Settings.Profile": the value is an object
+    /// inside the path, short of its end, so whoever gets it can change the rest of the path.
+    /// </summary>
+    private static bool TakesReferenceInsidePath(IOperation value, object variable, NavigationPath path)
+    {
+        var names = new List<string>();
+        var current = RoslynReader.SkipWrappers(value);
+
+        while (current is IPropertyReferenceOperation { Instance: { } instance } reference)
+        {
+            names.Insert(0, reference.Property.Name);
+            current = RoslynReader.SkipWrappers(instance);
+        }
+
+        return names.Count > 0 &&
+               names.Count < path.Segments.Length &&
+               path.StartsWith(names) &&
+               AreSame(GetVariable(current), variable);
+    }
+
+    /// <summary>
+    /// The property of every step of the path, from the type of the variable on; null for a step whose type is
+    /// not known. A collection step continues with the type of its elements.
+    /// </summary>
+    private static IPropertySymbol?[] ResolvePath(object variable, NavigationPath path)
+    {
+        var steps = new IPropertySymbol?[path.Segments.Length];
+        var type = variable switch
+        {
+            ILocalSymbol local => local.Type,
+            IParameterSymbol parameter => parameter.Type,
             _ => null,
         };
+
+        for (var index = 0; index < steps.Length && type is not null; index++)
+        {
+            var property = FindProperty(type, path.Segments[index]);
+            steps[index] = property;
+            type = property is null ? null : RoslynReader.GetElementType(property.Type) ?? property.Type;
+        }
+
+        return steps;
+    }
+
+    /// <summary>
+    /// The property of the type or of one of its base types; null when there is none.
+    /// </summary>
+    private static IPropertySymbol? FindProperty(ITypeSymbol type, string name)
+    {
+        for (var current = type; current is not null; current = current.BaseType)
+        {
+            if (current.GetMembers(name).OfType<IPropertySymbol>().FirstOrDefault() is { } property)
+            {
+                return property;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -331,9 +414,7 @@ internal sealed class WritesWalker
     /// "try/catch" is TryAndCatch, "catch when" wraps the handler into FilterAndHandler, "try/finally" is
     /// TryAndFinally. The try region is always the first nested one.
     /// </remarks>
-    /// <param name="block">Block.</param>
-    /// <returns>Try region or null.</returns>
-    public static ControlFlowRegion? FindHandledTryRegion(BasicBlock block)
+    private static ControlFlowRegion? FindHandledTryRegion(BasicBlock block)
     {
         var region = block.EnclosingRegion;
         while (region.EnclosingRegion is { } parent && region.FirstBlockOrdinal == block.Ordinal)
