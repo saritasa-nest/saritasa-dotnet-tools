@@ -103,7 +103,7 @@ jobs:
             --testProjectPath ${{ env.TEST_PROJECT_FOLDER }}/${{ env.PATH_TO_TEST_SOLUTION }}
 
       - name: Install lib for benchmarks comparison
-        run: sudo -E dotnet tool install --global PowerUtils.BenchmarkDotnet.Reporter
+        run: dotnet tool install --global PowerUtils.BenchmarkDotnet.Reporter
 
       - name: Run benchmarks compare
         run: |
