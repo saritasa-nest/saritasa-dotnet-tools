@@ -102,12 +102,10 @@ jobs:
             --artifacts ${{ env.DIR_BASELINE_REPORTS }} \
             --testProjectPath ${{ env.TEST_PROJECT_FOLDER }}/${{ env.PATH_TO_TEST_SOLUTION }}
 
-      - name: Install lib for benchmarks comparison
-        run: dotnet tool install --global PowerUtils.BenchmarkDotnet.Reporter
-
+      # dnx (.NET 10+) downloads and runs the tool without a separate install step.
       - name: Run benchmarks compare
         run: |
-          pbreporter compare \
+          dnx PowerUtils.BenchmarkDotnet.Reporter compare \
             -b ${{ env.DIR_BASELINE_REPORTS }}/results \
             -t ${{ env.DIR_TARGET_REPORTS }}/results \
             -f markdown \
